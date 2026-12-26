@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# xTU-C vendor probe servisi (procd)
+
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/xtuc-vendor-probe
+	procd_set_param respawn
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}

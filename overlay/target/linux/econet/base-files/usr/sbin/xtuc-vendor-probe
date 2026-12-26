@@ -1,0 +1,311 @@
+#!/bin/sh
+# xtuc-vendor-probe v2
+# xTU-C (karsi taraf / DSLAM) uretici adi ve dogrulanmis DSL istatistiklerini
+# okur; /tmp/xtuc_vendor ve /tmp/xtuc_stats dosyalarina yazar.
+# Kapali kaynak tc3162_dmt.ko'ya dokunmaz; sadece modulun kendi salt-okuma
+# komutlarini kullanir:
+#   ghs show vendor
+#   dmt aoc dump
+#   vsl2 show o_msg1
+#   vdsl2 show pms_pmd rx|tx
+#   vdsl2 show mgcnt
+#
+# Kullanim:
+#   xtuc-vendor-probe          -> servis dongusu (procd)
+#   xtuc-vendor-probe --once   -> tek seferlik toplama + ekrana yazdirma
+
+PROBE_VER=3
+OUT=/tmp/xtuc_vendor
+TMP_OUT="/tmp/xtuc_vendor.tmp.$$"
+STATS=/tmp/xtuc_stats
+TMP_STATS="/tmp/xtuc_stats.tmp.$$"
+LOG=/tmp/xtuc_stats.log
+METRICS=/proc/ecnt_dsl/metrics
+CMD=/proc/ecnt_dsl/cmd
+
+BS_US=""
+BS_DS=""
+RA_DS=""
+INP_DS_H=""
+INP_US_H=""
+FECS_NEAR=""
+FECS_FAR=""
+LOS_NEAR=""
+LOS_FAR=""
+
+log() {
+	printf '%s\n' "$*" >> "$LOG" 2>/dev/null
+}
+
+vendor_name() {
+	dmesg 2>/dev/null | awk '
+		/Far_End is/ {
+			line = $0
+			sub(/^.*Far_End is[ \t]*/, "", line)
+			gsub(/^[ \t\r]+|[ \t\r]+$/, "", line)
+			if (line != "") {
+				v = line
+			} else if (getline > 0) {
+				sub(/^\[[^]]*\][ \t]*/, "")
+				gsub(/^[ \t\r]+|[ \t\r]+$/, "")
+				v = $0
+			}
+		}
+		END { if (v != "") print v }
+	'
+}
+
+probe_vendor_once() {
+	printf '%s\n' "ghs show vendor" > "$CMD" 2>/dev/null || return 1
+	sleep 1
+	name=$(vendor_name)
+	case "$name" in
+		""|"Unknow"|"Unknown"|"Unknow ATU-R Vendor ID"|"Unknown ATU-R Vendor ID")
+			return 1
+			;;
+		*)
+			printf '%s\n' "$name" > "$TMP_OUT" || return 1
+			mv -f "$TMP_OUT" "$OUT" || return 1
+			log "vendor=$name"
+			return 0
+			;;
+	esac
+}
+
+send_cmd() {
+	log "cmd: $1"
+	printf '%s\n' "$1" > "$CMD" 2>/dev/null || {
+		log "cmd write FAILED: $1"
+		return 1
+	}
+	sleep 1
+	return 0
+}
+
+# dmt aoc dump -> "% US bitswapEn=on, DS bitswapEn=on"
+read_bitswap() {
+	kvs=$(dmesg 2>/dev/null | awk '
+		/US bitswapEn=/ {
+			line = $0
+			sub(/\r/, "", line)
+			us = ""; ds = ""
+			if (match(line, /US bitswapEn=[^,]+/)) {
+				us = substr(line, RSTART + 13, RLENGTH - 13)
+				gsub(/[ \t]+$/, "", us)
+			}
+			if (match(line, /DS bitswapEn=[^,]+/)) {
+				ds = substr(line, RSTART + 13, RLENGTH - 13)
+				gsub(/[ \t]+$/, "", ds)
+			}
+			if (us == "on" || us == "off") print "bs_us=" us
+			if (ds == "on" || ds == "off") print "bs_ds=" ds
+		}
+	')
+	BS_US=""; BS_DS=""
+	for kv in $kvs; do
+		case "$kv" in
+			bs_us=on) BS_US=on ;; bs_us=off) BS_US=off ;;
+			bs_ds=on) BS_DS=on ;; bs_ds=off) BS_DS=off ;;
+		esac
+	done
+	log "bitswap=[$kvs]"
+}
+
+# vsl2 show o_msg1 -> RA_MODE = AT_INIT(adaptive rate and does not change)
+read_ra_mode() {
+	RA_DS=$(dmesg 2>/dev/null | awk '
+		/RA_MODE[ \t]*=/ {
+			line = $0
+			sub(/\r/, "", line)
+			sub(/^.*RA_MODE[ \t]*=[ \t]*/, "", line)
+			gsub(/[ \t]+$/, "", line)
+			if (line ~ /^(AT_INIT|DYNAMIC|MANUAL)/) {
+				v = line
+				want = 0
+			} else if (line == "") {
+				# printk iki ayri satira bolunmus olabilir
+				want = 1
+			} else {
+				want = 0
+			}
+			next
+		}
+		want {
+			line = $0
+			sub(/\r/, "", line)
+			sub(/^\[[^]]*\][ \t]*/, "", line)
+			gsub(/[ \t]+$/, "", line)
+			if (line ~ /^(AT_INIT|DYNAMIC|MANUAL)/) {
+				v = line
+				want = 0
+			}
+		}
+		END { if (v != "") print v }
+	')
+	log "ra_mode_ds=[$RA_DS]"
+}
+
+# vdsl2 show pms_pmd rx|tx -> "INP       =  0.00 (symbols)"
+read_inp_hundredths() {
+	dmesg 2>/dev/null | awk -v dir="$1" '
+		$0 ~ "<<< " dir " PMSTC Parameters >>>" { want = 1; next }
+		want && /INP[ \t]*=/ {
+			line = $0
+			sub(/^.*INP[ \t]*=[ \t]*/, "", line)
+			if (match(line, /[0-9][0-9]*\.[0-9][0-9]/)) {
+				v = substr(line, RSTART, RLENGTH)
+				split(v, a, ".")
+				val = a[1] * 100 + a[2]
+				found = 1
+				want = 0
+			}
+		}
+		END { if (found) printf "%d", val }
+	'
+}
+
+# vdsl2 show mgcnt -> ilk deger aktif oturum sayacidir.
+# near/far fec sec ve near/far los sec satirlarini okur.
+read_mgcnt() {
+	kvs=$(dmesg 2>/dev/null | awk '
+		/near-end fec sec:/ {
+			v = $0
+			sub(/^.*fec sec:[ \t]*/, "", v)
+			sub(/\(.*/, "", v)
+			gsub(/[ \t\r]/, "", v)
+			if (v ~ /^[0-9]+$/) print "fecs_near=" v
+		}
+		/far-end fec sec:/ {
+			v = $0
+			sub(/^.*fec sec:[ \t]*/, "", v)
+			sub(/\(.*/, "", v)
+			gsub(/[ \t\r]/, "", v)
+			if (v ~ /^[0-9]+$/) print "fecs_far=" v
+		}
+		/near-end los sec:/ {
+			v = $0
+			sub(/^.*los sec:[ \t]*/, "", v)
+			sub(/\(.*/, "", v)
+			gsub(/[ \t\r]/, "", v)
+			if (v ~ /^[0-9]+$/) print "los_near=" v
+		}
+		/far-end los sec:/ {
+			v = $0
+			sub(/^.*los sec:[ \t]*/, "", v)
+			sub(/\(.*/, "", v)
+			gsub(/[ \t\r]/, "", v)
+			if (v ~ /^[0-9]+$/) print "los_far=" v
+		}
+	')
+	FECS_NEAR=""; FECS_FAR=""; LOS_NEAR=""; LOS_FAR=""
+	for kv in $kvs; do
+		case "$kv" in
+			fecs_near=*) FECS_NEAR=${kv#fecs_near=} ;;
+			fecs_far=*) FECS_FAR=${kv#fecs_far=} ;;
+			los_near=*) LOS_NEAR=${kv#los_near=} ;;
+			los_far=*) LOS_FAR=${kv#los_far=} ;;
+		esac
+	done
+	log "mgcnt=[$kvs]"
+}
+
+write_stats() {
+	: > "$TMP_STATS" || return 1
+	[ -n "$BS_US" ] && printf 'bitswap_us=%s\n' "$BS_US" >> "$TMP_STATS"
+	[ -n "$BS_DS" ] && printf 'bitswap_ds=%s\n' "$BS_DS" >> "$TMP_STATS"
+	[ -n "$RA_DS" ] && printf 'ra_mode_ds=%s\n' "$RA_DS" >> "$TMP_STATS"
+	[ -n "$INP_DS_H" ] && printf 'inp_ds_h=%s\n' "$INP_DS_H" >> "$TMP_STATS"
+	[ -n "$INP_US_H" ] && printf 'inp_us_h=%s\n' "$INP_US_H" >> "$TMP_STATS"
+	[ -n "$FECS_NEAR" ] && printf 'fecs_near=%s\n' "$FECS_NEAR" >> "$TMP_STATS"
+	[ -n "$FECS_FAR" ] && printf 'fecs_far=%s\n' "$FECS_FAR" >> "$TMP_STATS"
+	[ -n "$LOS_NEAR" ] && printf 'los_near=%s\n' "$LOS_NEAR" >> "$TMP_STATS"
+	[ -n "$LOS_FAR" ] && printf 'los_far=%s\n' "$LOS_FAR" >> "$TMP_STATS"
+	mv -f "$TMP_STATS" "$STATS" || return 1
+}
+
+collect_session_stats() {
+	BS_US=""; BS_DS=""; RA_DS=""
+	INP_DS_H=""; INP_US_H=""
+	FECS_NEAR=""; FECS_FAR=""; LOS_NEAR=""; LOS_FAR=""
+	: > "$LOG" 2>/dev/null
+	log "collect start (probe v$PROBE_VER)"
+	rm -f "$STATS" "$TMP_STATS"
+	# Bos olsa bile dosyayi hemen olustur: servisin calistigini dogrular.
+	write_stats
+
+	send_cmd "dmt aoc dump" && read_bitswap
+	write_stats
+
+	send_cmd "vdsl2 show o_msg1" && read_ra_mode
+	write_stats
+
+	send_cmd "vdsl2 show pms_pmd rx" && INP_DS_H=$(read_inp_hundredths RX)
+	log "inp_ds_h=[$INP_DS_H]"
+	write_stats
+
+	send_cmd "vdsl2 show pms_pmd tx" && INP_US_H=$(read_inp_hundredths TX)
+	log "inp_us_h=[$INP_US_H]"
+	write_stats
+
+	send_cmd "vdsl2 show mgcnt" && read_mgcnt
+	write_stats
+	log "collect done"
+}
+
+refresh_mgcnt() {
+	send_cmd "vdsl2 show mgcnt" || return 0
+	read_mgcnt
+	write_stats
+}
+
+# Manuel test: servisten bagimsiz tek seferlik toplama
+if [ "$1" = "--once" ]; then
+	collect_session_stats
+	echo "== $STATS =="
+	cat "$STATS" 2>/dev/null
+	echo "== $LOG =="
+	cat "$LOG" 2>/dev/null
+	exit 0
+fi
+
+IN_SESSION=0
+PREV_UP=0
+TICKS=0
+
+log "probe v$PROBE_VER started"
+
+while :; do
+	state=$(awk -F': *' '/^link_state:/{print $2; exit}' "$METRICS" 2>/dev/null)
+
+	if [ "$state" = "0x20" ]; then
+		up=$(awk -F': *' '/^uptime_s:/{print $2; exit}' "$METRICS" 2>/dev/null)
+		case "$up" in ''|*[!0-9]*) up=0 ;; esac
+
+		if [ "$IN_SESSION" != "1" ] || [ "$up" -lt "$PREV_UP" ]; then
+			rm -f "$OUT" "$TMP_OUT" "$STATS" "$TMP_STATS"
+			if ! probe_vendor_once; then
+				sleep 15
+				state2=$(awk -F': *' '/^link_state:/{print $2; exit}' "$METRICS" 2>/dev/null)
+				[ "$state2" = "0x20" ] && probe_vendor_once
+			fi
+			state3=$(awk -F': *' '/^link_state:/{print $2; exit}' "$METRICS" 2>/dev/null)
+			[ "$state3" = "0x20" ] && collect_session_stats
+			IN_SESSION=1
+			TICKS=0
+		else
+			TICKS=$((TICKS + 1))
+			if [ "$TICKS" -ge 6 ]; then
+				TICKS=0
+				refresh_mgcnt
+			fi
+		fi
+		PREV_UP=$up
+	else
+		IN_SESSION=0
+		PREV_UP=0
+		TICKS=0
+		rm -f "$OUT" "$TMP_OUT" "$STATS" "$TMP_STATS"
+	fi
+
+	sleep 10
+done
